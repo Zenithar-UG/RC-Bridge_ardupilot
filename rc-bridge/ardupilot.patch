@@ -1,0 +1,100 @@
+diff --git a/libraries/SITL/SIM_MotorBoat.h b/libraries/SITL/SIM_MotorBoat.h
+index 66c6367..563b969 100644
+--- a/libraries/SITL/SIM_MotorBoat.h
++++ b/libraries/SITL/SIM_MotorBoat.h
+@@ -30,6 +30,14 @@ public:
+     MotorBoat(const char *frame_str) : Sailboat(frame_str) {
+         motor_connected = true;
+         sail_area = 0.0;
++        bow_thruster_ch = 3;    // SERVO4: bow thruster (RC-Ship-Helm)
++        // RC-Ship-Helm, fitted to logged lake runs (sim/log_dynamics.py): coasting dv/dt = -0.18 v^2,
++        // displacement hull stays below hull speed (~1.7 m/s at full throttle), turning circle ~1.8 m
++        // at full rudder (the default). The model mass is 2, so drag k = 0.18 * 2.
++        hull_drag_k = 0.36f;
++        hull_drag_lin = 0.0f;
++        throttle_force_max = 0.36f * sq(1.7f);
++        reverse_eff = 0.6f;     // propeller astern works worse
+     }
+ 
+     /* static object creator */
+diff --git a/libraries/SITL/SIM_Sailboat.cpp b/libraries/SITL/SIM_Sailboat.cpp
+index f1e2c5e..58abbea 100644
+--- a/libraries/SITL/SIM_Sailboat.cpp
++++ b/libraries/SITL/SIM_Sailboat.cpp
+@@ -259,6 +259,20 @@ void Sailboat::update(const struct sitl_input &input)
+     // yaw rate in degrees/s
+     float yaw_rate = get_yaw_rate(steering, speed);
+ 
++    // bow thruster (RC-Ship-Helm): lateral force at the bow, mostly turns the hull,
++    // loses effect with speed through the water
++    float bow = 0.0f;
++    float bow_fade = 0.0f;
++    if (bow_thruster_ch >= 0 && input.servos[bow_thruster_ch] != 0) {
++        bow = constrain_float(normalise_servo_input(input.servos[bow_thruster_ch]), -1.0f, 1.0f);
++        bow_fade = 1.0f / (1.0f + sq(speed / 1.0f));
++    }
++    if (bow_thruster_ch >= 0) {
++        // thruster spin-up and hull inertia: first-order lag, about 0.7 s
++        bow_yaw_rate += (bow * 25.0f * bow_fade - bow_yaw_rate) * MIN(delta_time / 0.7f, 1.0f);
++        yaw_rate += bow_yaw_rate;
++    }
++
+     gyro = Vector3f(0,0,radians(yaw_rate)) + wave_gyro;
+ 
+     // update attitude
+@@ -273,7 +287,7 @@ void Sailboat::update(const struct sitl_input &input)
+     // decays exponentially at low speed, like a real displacement hull.
+     // The linear term is not negligible: it is 1/speed of the quadratic
+     // term (about 50-67% at 1.5-2m/s) and about 9% of total drag at 10m/s.
+-    float hull_drag = sq(speed) * 0.5f + fabsf(speed) * 0.5f;
++    float hull_drag = sq(speed) * hull_drag_k + fabsf(speed) * hull_drag_lin;
+     if (!is_positive(speed)) {
+         hull_drag *= -1.0f;
+     }
+@@ -285,10 +299,13 @@ void Sailboat::update(const struct sitl_input &input)
+         if (skid_steering) {
+             const float throttle_left = input.servos[MOTORLEFT_SERVO_CH] ? normalise_servo_input(input.servos[MOTORLEFT_SERVO_CH]) : 0;
+             const float throttle_right = input.servos[MOTORRIGHT_SERVO_CH] ? normalise_servo_input(input.servos[MOTORRIGHT_SERVO_CH]) : 0;
+-            throttle_force = (0.5f*(throttle_left + throttle_right)) * 50.0f;
++            throttle_force = (0.5f*(throttle_left + throttle_right)) * throttle_force_max;
+         } else {
+             const float throttle_out = input.servos[THROTTLE_SERVO_CH] ? normalise_servo_input(input.servos[THROTTLE_SERVO_CH]) : 0;
+-            throttle_force = throttle_out * 50.0f;
++            throttle_force = throttle_out * throttle_force_max;
++            if (throttle_force < 0) {
++                throttle_force *= reverse_eff;
++            }
+         }
+     }
+ 
+@@ -299,6 +316,12 @@ void Sailboat::update(const struct sitl_input &input)
+     // add in accel due to direction change
+     accel_body.y += radians(yaw_rate) * speed;
+ 
++    if (bow_thruster_ch >= 0) {
++        // sideways push from the bow thruster, hull resists sideways motion
++        const float vy = velocity_body.y;
++        accel_body.y += bow * 0.3f * bow_fade - (1.0f * vy + 3.3f * vy * fabsf(vy));
++    }
++
+     // now in earth frame
+     // remove roll and pitch effects from waves
+     float r, p, y;
+diff --git a/libraries/SITL/SIM_Sailboat.h b/libraries/SITL/SIM_Sailboat.h
+index e17d2c0..3de4cd3 100644
+--- a/libraries/SITL/SIM_Sailboat.h
++++ b/libraries/SITL/SIM_Sailboat.h
+@@ -41,6 +41,13 @@ public:
+ 
+ protected:
+     bool motor_connected;       // true if this frame has a motor
++    int8_t bow_thruster_ch = -1;    // servo output index of a bow thruster, -1 = none (RC-Ship-Helm)
++    float bow_yaw_rate = 0.0f;      // deg/s from the bow thruster, lagged
++    // hull and drive (RC-Ship-Helm: set from logged lake runs in SIM_MotorBoat.h)
++    float hull_drag_k = 0.5f;       // N per (m/s)^2, hull drag = k * v^2
++    float hull_drag_lin = 0.5f;     // N per m/s, linear part
++    float throttle_force_max = 50.0f;   // N at full throttle ahead
++    float reverse_eff = 1.0f;       // thrust astern as a fraction of thrust ahead
+     bool skid_steering;         // true if this vehicle is a skid-steering vehicle
+     float sail_area; // 1.0 for normal area
+ 
